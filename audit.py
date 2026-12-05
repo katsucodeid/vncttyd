@@ -46,7 +46,7 @@ def tls_check(host):
         result["error"] = type(exc).__name__ + ": " + str(exc)[:160]
     return result
 
-def request_once(url):
+def request_once(url, depth=0):
     opener = urllib.request.build_opener(NoRedirect)
     req = urllib.request.Request(url, headers={"User-Agent": "KatsuCode-PassiveAudit/1.0", "Accept": "*/*"}, method="GET")
     try:
@@ -56,7 +56,12 @@ def request_once(url):
     except Exception as exc:
         return {"url": url, "error": type(exc).__name__ + ": " + str(exc)[:160]}
     status = getattr(response, "status", response.code)
-    headers = {k.lower(): v for k, v in response.headers.items()}
+    cookie_headers = response.headers.get_all("Set-Cookie") or []
+    cookie_attributes = []
+    for raw_cookie in cookie_headers:
+        parts = [part.strip() for part in raw_cookie.split(";")[1:]]
+        cookie_attributes.append([part.split("=", 1)[0].lower() for part in parts])
+    headers = {k.lower(): v for k, v in response.headers.items() if k.lower() != "set-cookie"}
     location = headers.get("location")
     body = b""
     if status not in (301, 302, 303, 307, 308):
@@ -65,7 +70,7 @@ def request_once(url):
         except Exception:
             pass
     response.close()
-    result = {"url": url, "status": status, "headers": headers}
+    result = {"url": url, "status": status, "headers": headers, "set_cookie_attributes": cookie_attributes}
     if len(body) > MAX_BODY:
         result["body_truncated"] = True
         body = body[:MAX_BODY]
@@ -75,8 +80,10 @@ def request_once(url):
         host = (p.hostname or "").lower().rstrip(".")
         result["redirect_location"] = target
         result["redirect_allowed"] = p.scheme == "https" and host in ALLOWED_HOSTS
-        if result["redirect_allowed"]:
-            result["redirect_result"] = request_once(target)
+        if result["redirect_allowed"] and depth < 2:
+            result["redirect_result"] = request_once(target, depth + 1)
+        elif result["redirect_allowed"]:
+            result["redirect_note"] = "Batas dua redirect tercapai."
         else:
             result["redirect_note"] = "Redirect tidak diikuti karena di luar allowlist."
     if url.endswith("/sitemap.xml") and body:
@@ -86,13 +93,14 @@ def request_once(url):
     result["body_bytes_read"] = len(body)
     return result
 
-def cookie_findings(headers):
-    raw = headers.get("set-cookie", "")
-    if not raw:
-        return []
-    attrs = {x.strip().split("=", 1)[0].lower() for x in raw.split(";")[1:]}
-    return ["Set-Cookie yang terlihat tidak memuat atribut " + name
-            for name in ("secure", "httponly", "samesite") if name not in attrs]
+def cookie_findings(cookie_attributes):
+    findings = []
+    for index, attrs_list in enumerate(cookie_attributes, start=1):
+        attrs = set(attrs_list)
+        for name in ("secure", "httponly", "samesite"):
+            if name not in attrs:
+                findings.append("Cookie ke-" + str(index) + " tidak memuat atribut " + name)
+    return findings
 
 def analyze(results):
     findings = []
@@ -112,7 +120,7 @@ def analyze(results):
         findings.append({"severity": "INFO", "item": "Perlindungan framing tidak terlihat.", "evidence": "X-Frame-Options dan CSP frame-ancestors tidak ditemukan."})
     if h.get("access-control-allow-origin") == "*":
         findings.append({"severity": "REVIEW", "item": "CORS mengizinkan origin wildcard.", "evidence": "Access-Control-Allow-Origin: *; dampak bergantung pada endpoint."})
-    for item in cookie_findings(h):
+    for item in cookie_findings(home.get("set_cookie_attributes", [])):
         findings.append({"severity": "REVIEW", "item": item, "evidence": "Atribut cookie diperiksa tanpa menyimpan nilai cookie."})
     return findings
 
